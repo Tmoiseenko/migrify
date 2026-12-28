@@ -123,7 +123,9 @@ def _normalize_type(t: sa.types.TypeEngine) -> type:
     return candidates[0] if candidates else type(t)
 
 
-def _types_equivalent(a: sa.types.TypeEngine, b: sa.types.TypeEngine) -> bool:
+def _types_equivalent(
+    a: sa.types.TypeEngine, b: sa.types.TypeEngine, dialect=None,
+) -> bool:
     """
     Check whether two column types are semantically equivalent.
 
@@ -132,7 +134,18 @@ def _types_equivalent(a: sa.types.TypeEngine, b: sa.types.TypeEngine) -> bool:
     postgresql.INTEGER→Integer) before comparing, so dialect-specific
     subtypes and SQL-standard aliases are treated as equal.
     """
-    return _normalize_type(a) is _normalize_type(b)
+    if dialect is not None and a.compile(dialect=dialect).upper() == b.compile(dialect=dialect).upper():
+        return True
+    if _normalize_type(a) is not _normalize_type(b):
+        return False
+    for attr in ("length", "precision", "scale"):
+        a_value = getattr(a, attr, None)
+        b_value = getattr(b, attr, None)
+        if a_value is not None and b_value is not None and a_value != b_value:
+            return False
+    if dialect is not None and isinstance(a, (sa.DateTime, sa.Time)):
+        return a.compile(dialect=dialect).upper() == b.compile(dialect=dialect).upper()
+    return True
 
 
 def _col_from_reflected(col_info: dict) -> sa.Column:
@@ -386,12 +399,15 @@ class SchemaComparator:
 
         return diffs
 
-    @staticmethod
-    def _diff_column(model_col: sa.Column, db_info: dict, compare_types: bool = True) -> dict[str, Any]:
+    def _diff_column(
+        self, model_col: sa.Column, db_info: dict, compare_types: bool = True,
+    ) -> dict[str, Any]:
         """Return a dict of changed attributes between model column and DB column."""
         changes: dict[str, Any] = {}
 
-        if compare_types and not _types_equivalent(model_col.type, db_info["type"]):
+        if compare_types and not _types_equivalent(
+            model_col.type, db_info["type"], self._engine.dialect
+        ):
             changes["type"] = model_col.type
 
         model_nullable = model_col.nullable if model_col.nullable is not None else True

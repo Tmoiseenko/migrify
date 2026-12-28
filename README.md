@@ -55,18 +55,32 @@ migrify make --autogenerate add_phone_to_users
 ```
 
 > **Autogenerate requirement:** the module set in `models_module` must expose a
-> `metadata` attribute of type `sqlalchemy.MetaData`.  With declarative models,
-> add one line to your models package:
->
-> ```python
-> # myapp/models/__init__.py
-> from .base import Base          # your DeclarativeBase
-> # ... other imports ...
->
-> metadata = Base.metadata        # ← required for --autogenerate
-> ```
->
+> `metadata` attribute of type `sqlalchemy.MetaData`. With declarative models,
+> add `metadata = Base.metadata` to your models package after importing the models.
 > The attribute name can be changed via `models_metadata_attr` in the config.
+
+Autogenerate excludes the configured migration tracking table. Review generated
+migrations before applying them. For newly added columns, simple scalar Python
+`default` values are converted to **permanent database defaults** using the
+configured database dialect; an explicit `server_default` takes precedence.
+Callable and other unsupported Python defaults require an explicit
+`server_default` or a manually written migration. Python defaults on existing
+columns are not compared. Adding a non-nullable column without a database
+default may fail when the table already contains rows.
+
+### Starting with an existing database
+
+For a database whose schema already exists, `migrify baseline` creates a marker
+file and records it as applied without running migrations or capturing the
+schema. It requires at least one table in the default schema, an empty migration
+history, and no existing migration scripts in `migrations_dir`. Use a separate
+directory and tracking table if experimenting alongside another migration
+history. Do not run migration or schema changes concurrently with baselining.
+
+The marker cannot rebuild the schema in another database. Rollback of later
+migrations is allowed, but rolling back across the baseline, `reset`, and
+`fresh` are blocked. A pending baseline cannot be applied, including in
+`--pretend` mode. Keep both the marker file and its history record.
 
 **3. Edit the migration file:**
 
@@ -102,6 +116,7 @@ migrify fresh            # drop everything and re-migrate
 
 | Command | Description |
 |---|---|
+| `migrify baseline` | Mark an existing schema as the irreversible starting point |
 | `migrify init` | Scaffold `migrations/` dir and `migrify.toml` template |
 | `migrify migrate` | Apply all pending migrations |
 | `migrify migrate --step` | Apply pending, each in its own batch |

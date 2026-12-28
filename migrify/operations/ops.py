@@ -147,7 +147,8 @@ class Operations:
 
         default_clause = ""
         if column.server_default is not None:
-            default_clause = f" DEFAULT {column.server_default.arg}"
+            default = dialect.ddl_compiler(dialect, None).get_column_default_string(column)
+            default_clause = f" DEFAULT {default}"
 
         preparer = dialect.identifier_preparer
         table_ref = (
@@ -157,11 +158,9 @@ class Operations:
         )
         col_ref = preparer.quote(column.name)
 
-        self._conn.execute(
-            text(
-                f"ALTER TABLE {table_ref} ADD COLUMN"
-                f" {col_ref} {type_str} {null_clause}{default_clause}"
-            )
+        self._conn.exec_driver_sql(
+            f"ALTER TABLE {table_ref} ADD COLUMN"
+            f" {col_ref} {type_str} {null_clause}{default_clause}"
         )
 
     def drop_column(

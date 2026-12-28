@@ -14,6 +14,7 @@ Commands
 from __future__ import annotations
 
 import sys
+from glob import escape
 from pathlib import Path
 
 import click
@@ -23,7 +24,7 @@ from migrify.config import Config
 from migrify.migrator import Migrator
 from migrify.repository.database import DatabaseMigrationRepository
 from migrify.script.creator import MigrationCreator
-from migrify.script.loader import ScriptLoader
+from migrify.script.loader import BASELINE_NAME, ScriptLoader, is_baseline_name
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -71,6 +72,72 @@ def _load_config(db_url: str | None) -> Config:
 @click.version_option(package_name="migrify")
 def cli() -> None:
     """migrify — database migrations with Alembic power and Laravel simplicity."""
+
+
+# ---------------------------------------------------------------------------
+# baseline
+# ---------------------------------------------------------------------------
+
+@cli.command()
+@click.confirmation_option(
+    prompt=(
+        "Baseline records the existing schema without saving it. "
+        "It cannot be rolled back or used to rebuild the database. Continue?"
+    )
+)
+def baseline() -> None:
+    """Mark an existing database as the irreversible starting point."""
+    config = _load_config(None)
+    engine = sa.create_engine(config.db_url)
+    repo = DatabaseMigrationRepository(engine, table_name=config.migrations_table)
+    loader = ScriptLoader(Path(config.migrations_dir))
+
+    if loader.get_all_scripts():
+        raise click.ClickException(
+            "Baseline requires an empty migrations directory. "
+            "Use a separate migrations_dir; existing migration files are not changed."
+        )
+    if repo.repository_exists() and repo.get_ran():
+        raise click.ClickException(
+            "Baseline requires an empty migration history; existing records are not changed."
+        )
+    tables = set(sa.inspect(engine).get_table_names()) - {config.migrations_table}
+    if not tables:
+        raise click.ClickException("Baseline requires an existing database schema with tables.")
+
+    creator = MigrationCreator(Path(config.migrations_dir))
+    marker = (
+        '"""Baseline marker. This file does not describe or recreate the schema."""\n\n'
+        'def upgrade() -> None:\n'
+        '    raise RuntimeError("Baseline cannot recreate the existing schema.")\n\n'
+        'def downgrade() -> None:\n'
+        '    raise RuntimeError("Baseline cannot be rolled back.")\n'
+    )
+    try:
+        path = creator.create(BASELINE_NAME, content=marker, exclusive=True)
+    except OSError as exc:
+        raise click.ClickException(f"Could not create baseline file: {exc}") from exc
+
+    try:
+        if not repo.repository_exists():
+            repo.create_repository()
+        if repo.get_ran():
+            raise click.ClickException(
+                f"Migration history changed; baseline was not recorded. "
+                f"Inspect the history and {path} before retrying."
+            )
+        repo.log(path.stem, 1)
+    except sa.exc.SQLAlchemyError as exc:
+        raise click.ClickException(
+            f"Could not record baseline. Inspect migration history and {path} "
+            f"before retrying: {exc}"
+        ) from exc
+
+    _echo_ok(f"Recorded baseline: {path}")
+    _echo_info(
+        "The existing schema was not captured. Rollback cannot cross this baseline; "
+        "reset and fresh are blocked."
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -153,6 +220,8 @@ def reset(db_url: str | None, pretend: bool) -> None:
 
     if report.failed:
         _echo_err(f"Reset failed at: {report.failed.name}")
+        if report.failed.error:
+            click.echo(report.failed.error, err=True)
         sys.exit(1)
 
     _echo_ok(f"Reset {len(report.applied)} migration(s).")
@@ -174,6 +243,8 @@ def fresh(db_url: str | None, pretend: bool) -> None:
 
     if report.failed:
         _echo_err(f"Fresh failed at: {report.failed.name}")
+        if report.failed.error:
+            click.echo(report.failed.error, err=True)
         sys.exit(1)
 
     _echo_ok(f"Fresh complete — ran {len(report.applied)} migration(s).")
@@ -246,6 +317,10 @@ def make(
     """
     config = _load_config(db_url)
     creator = MigrationCreator(Path(config.migrations_dir))
+    if is_baseline_name(Path(creator._make_filename(name)).stem):
+        raise click.ClickException(
+            f"{BASELINE_NAME!r} is reserved for the baseline command."
+        )
 
     if autogenerate:
         if not config.models_module:
@@ -266,7 +341,7 @@ def make(
         upgrade_body, downgrade_body = generate_migration_content(
             engine,
             metadata,
-            exclude_tables=set(config.exclude_tables) if config.exclude_tables else None,
+            exclude_tables={*config.exclude_tables, escape(config.migrations_table)},
             compare_types=config.compare_types,
             exclude_indexes=set(config.exclude_indexes) if config.exclude_indexes else None,
             exclude_columns=set(config.exclude_columns) if config.exclude_columns else None,

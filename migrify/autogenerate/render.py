@@ -7,7 +7,11 @@ matching what a developer would write by hand.
 
 from __future__ import annotations
 
+import math
+from decimal import Decimal
+
 import sqlalchemy as sa
+from sqlalchemy.engine import Dialect
 from sqlalchemy.sql.elements import ClauseElement
 from sqlalchemy.sql.sqltypes import TypeEngine
 
@@ -70,7 +74,10 @@ def render_type(t: TypeEngine) -> str:
 # Column renderer
 # ---------------------------------------------------------------------------
 
-def render_column(col: sa.Column, indent: int = 8) -> str:
+def render_column(
+    col: sa.Column, indent: int = 8, *, dialect: Dialect | None = None,
+    include_python_default: bool = False,
+) -> str:
     """
     Render a ``sa.Column(...)`` expression.
 
@@ -91,15 +98,40 @@ def render_column(col: sa.Column, indent: int = 8) -> str:
     if not col.nullable and not col.primary_key:
         parts.append("nullable=False")
     if col.server_default is not None:
-        sd = col.server_default
-        if hasattr(sd, "arg"):
-            arg = sd.arg
-            if isinstance(arg, str):
-                parts.append(f"server_default={arg!r}")
-            elif isinstance(arg, ClauseElement):
-                compiled = str(arg.compile(compile_kwargs={"literal_binds": True}))
-                parts.append(f"server_default=sa.text({compiled!r})")
-        # FetchedValue (no arg) — no server_default to render
+        val = getattr(col.server_default, "arg", None)
+        if isinstance(val, str):
+            parts.append(f"server_default={val!r}")
+        elif isinstance(val, ClauseElement):
+            sql = str(val.compile(dialect=dialect, compile_kwargs={"literal_binds": True}))
+            sql = sql.replace(":", r"\:")
+            parts.append(f"server_default=sa.text({sql!r})")
+    elif include_python_default and col.default is not None:
+        default = col.default
+        if not default.is_scalar or not isinstance(default.arg, (bool, int, float, str, Decimal)):
+            raise ValueError(
+                f"Cannot convert Python default for {col.table.name}.{col.name} to a "
+                "server default; specify server_default explicitly or create the migration manually."
+            )
+        finite = (
+            default.arg.is_finite() if isinstance(default.arg, Decimal)
+            else math.isfinite(default.arg) if isinstance(default.arg, float)
+            else True
+        )
+        if not finite:
+            raise ValueError(f"Non-finite default for {col.table.name}.{col.name} cannot be rendered.")
+        if dialect is None:
+            raise ValueError("A database dialect is required to render Python defaults.")
+        try:
+            sql = str(sa.literal(default.arg, type_=col.type).compile(
+                dialect=dialect, compile_kwargs={"literal_binds": True}
+            ))
+        except (sa.exc.CompileError, TypeError, ValueError) as exc:
+            raise ValueError(
+                f"Cannot render Python default for {col.table.name}.{col.name}; "
+                "specify server_default explicitly or create the migration manually."
+            ) from exc
+        sql = sql.replace(":", r"\:")
+        parts.append(f"server_default=sa.text({sql!r})")
     if col.comment:
         parts.append(f"comment={col.comment!r}")
 
@@ -142,8 +174,10 @@ def render_drop_table(diff: DropTableDiff) -> str:
     return f"    op.drop_table({diff.table_name!r}{schema_str})"
 
 
-def render_add_column(diff: AddColumnDiff) -> str:
-    col_str = render_column(diff.column, indent=0).rstrip(",")
+def render_add_column(diff: AddColumnDiff, dialect: Dialect | None = None) -> str:
+    col_str = render_column(
+        diff.column, indent=0, dialect=dialect, include_python_default=True
+    ).rstrip(",")
     schema_str = f", schema={diff.schema!r}" if diff.schema else ""
     return (
         f"    op.add_column(\n"
@@ -243,14 +277,14 @@ def render_drop_fk(diff: DropForeignKeyDiff) -> str:
 # Dispatch
 # ---------------------------------------------------------------------------
 
-def render_diff(diff: Diff) -> str:
+def render_diff(diff: Diff, dialect: Dialect | None = None) -> str:
     """Render a single Diff object to a Python source string."""
     if isinstance(diff, CreateTableDiff):
         return render_create_table(diff)
     if isinstance(diff, DropTableDiff):
         return render_drop_table(diff)
     if isinstance(diff, AddColumnDiff):
-        return render_add_column(diff)
+        return render_add_column(diff, dialect)
     if isinstance(diff, DropColumnDiff):
         return render_drop_column(diff)
     if isinstance(diff, AlterColumnDiff):
@@ -266,15 +300,15 @@ def render_diff(diff: Diff) -> str:
     return f"    # TODO: unhandled diff: {diff!r}"
 
 
-def render_upgrade_body(diffs: list[Diff]) -> str:
+def render_upgrade_body(diffs: list[Diff], dialect: Dialect | None = None) -> str:
     """Render the body of the ``upgrade()`` function."""
     if not diffs:
         return "    pass"
-    lines = [render_diff(d) for d in diffs
+    lines = [render_diff(d, dialect) for d in diffs
              if not isinstance(d, (DropTableDiff, DropColumnDiff, DropIndexDiff, DropForeignKeyDiff))]
     # DropTable/DropColumn in the diff means they were REMOVED from models →
     # upgrade() should drop them; downgrade() should add them back.
-    lines += [render_diff(d) for d in diffs
+    lines += [render_diff(d, dialect) for d in diffs
               if isinstance(d, (DropTableDiff, DropColumnDiff, DropIndexDiff, DropForeignKeyDiff))]
     return "\n\n".join(lines) if lines else "    pass"
 

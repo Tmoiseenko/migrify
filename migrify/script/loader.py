@@ -11,6 +11,12 @@ from migrify.exceptions import ScriptError
 
 # Migration filenames must start with a timestamp: YYYY_MM_DD_HHmmss_<name>.py
 _TIMESTAMP_RE = re.compile(r"^\d{4}_\d{2}_\d{2}_\d{6}_")
+BASELINE_NAME = "migrify_baseline"
+_BASELINE_RE = re.compile(r"^\d{4}_\d{2}_\d{2}_\d{6}_migrify_baseline$")
+
+
+def is_baseline_name(name: str) -> bool:
+    return bool(_BASELINE_RE.fullmatch(name))
 
 
 class MigrationScript:

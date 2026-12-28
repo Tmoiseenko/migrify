@@ -42,6 +42,7 @@ class MigrationCreator:
         content: str | None = None,
         upgrade_body: str | None = None,
         downgrade_body: str | None = None,
+        exclusive: bool = False,
     ) -> Path:
         """
         Generate a new migration file.
@@ -78,7 +79,8 @@ class MigrationCreator:
         else:
             body = self._render("migration.py.j2")
 
-        path.write_text(body, encoding="utf-8")
+        with path.open("x" if exclusive else "w", encoding="utf-8") as file:
+            file.write(body)
         return path
 
     # ------------------------------------------------------------------

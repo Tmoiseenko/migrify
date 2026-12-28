@@ -25,7 +25,7 @@ from sqlalchemy.engine import Engine
 
 from migrify.operations.ops import Operations, _current_ops
 from migrify.repository import MigrationRepositoryInterface
-from migrify.script.loader import MigrationScript, ScriptLoader
+from migrify.script.loader import MigrationScript, ScriptLoader, is_baseline_name
 
 # ---------------------------------------------------------------------------
 # Result & Event types
@@ -112,6 +112,18 @@ class Migrator:
         self._ensure_repository()
         ran = self._repo.get_ran()
         pending = self._loader.get_pending(ran)
+        baselines = [name for name in ran if is_baseline_name(name)]
+
+        for script in pending:
+            if is_baseline_name(script.name):
+                return self._baseline_failure(script.name, "upgrade")
+            if baselines and script.name <= max(baselines):
+                return MigrateReport(failed=MigrationResult(
+                    name=script.name,
+                    direction="upgrade",
+                    success=False,
+                    error="A pending migration cannot precede the recorded baseline.",
+                ))
 
         if not pending:
             self._log("Nothing to migrate.")
@@ -154,6 +166,12 @@ class Migrator:
         self._ensure_repository()
         report = MigrateReport()
 
+        records = self._repo.get_all()
+        selected_batches = sorted({record.batch for record in records}, reverse=True)[:max(0, batches)]
+        for record in records:
+            if record.batch in selected_batches and is_baseline_name(record.migration):
+                return self._baseline_failure(record.migration, "downgrade")
+
         last_batch = self._repo.get_last_batch_number()
         if last_batch == 0:
             self._log("Nothing to roll back.")
@@ -193,6 +211,10 @@ class Migrator:
         report = MigrateReport()
 
         all_ran = self._repo.get_ran()
+        for name in all_ran:
+            if is_baseline_name(name):
+                return self._baseline_failure(name, "downgrade")
+
         if not all_ran:
             self._log("Nothing to reset.")
             return report
@@ -225,6 +247,14 @@ class Migrator:
         Equivalent to Laravel's ``migrate:fresh``.
         WARNING: This is destructive — all data will be lost.
         """
+        for script in self._loader.get_all_scripts():
+            if is_baseline_name(script.name):
+                return self._baseline_failure(script.name, "fresh")
+        if self._repo.repository_exists():
+            for name in self._repo.get_ran():
+                if is_baseline_name(name):
+                    return self._baseline_failure(name, "fresh")
+
         if not pretend:
             self._log("Dropping all tables…")
             self._drop_all_tables()
@@ -252,6 +282,19 @@ class Migrator:
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
+
+    @staticmethod
+    def _baseline_failure(name: str, direction: str) -> MigrateReport:
+        return MigrateReport(failed=MigrationResult(
+            name=name,
+            direction=direction,
+            success=False,
+            error=(
+                "A baseline only records an existing schema: it cannot be applied, "
+                "rolled back, reset, or used with fresh. Later migrations may be "
+                "rolled back without crossing the baseline."
+            ),
+        ))
 
     def _ensure_repository(self) -> None:
         if not self._repo.repository_exists():

@@ -101,8 +101,11 @@ def generate_migration_content(
         Indented Python source (4-space) ready to be inserted into a migration
         template.  Both strings already contain leading indentation.
     """
-    diffs = compare_metadata(engine, metadata, include_schemas, exclude_tables, compare_types, exclude_indexes, exclude_columns)
-    return render_upgrade_body(diffs), render_downgrade_body(diffs)
+    diffs = compare_metadata(
+        engine, metadata, include_schemas, exclude_tables, compare_types,
+        exclude_indexes, exclude_columns,
+    )
+    return render_upgrade_body(diffs, engine.dialect), render_downgrade_body(diffs)
 
 
 def load_metadata_from_module(module_path: str, attr: str = "metadata") -> sa.MetaData:
